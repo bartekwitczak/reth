@@ -21,8 +21,9 @@ use reth_rpc_eth_api::{
     EthApiTypes, RpcNodeCore,
 };
 use reth_rpc_eth_types::{
-    builder::config::PendingBlockKind, receipt::EthReceiptConverter, EthApiError, EthStateCache,
-    FeeHistoryCache, GasCap, GasPriceOracle, PendingBlock,
+    builder::config::PendingBlockKind, receipt::EthReceiptConverter,
+    state_cache::RpcStateCacheHandle, EthApiError, EthStateCache, FeeHistoryCache, GasCap,
+    GasPriceOracle, PendingBlock,
 };
 use reth_storage_api::{noop::NoopProvider, BlockReaderIdExt, ProviderHeader};
 use reth_tasks::{
@@ -183,6 +184,10 @@ where
     fn cache(&self) -> &EthStateCache<N::Primitives> {
         self.inner.cache()
     }
+
+    fn rpc_state_cache(&self) -> Option<&RpcStateCacheHandle> {
+        self.inner.state_cache()
+    }
 }
 
 impl<N, Rpc> std::fmt::Debug for EthApi<N, Rpc>
@@ -287,6 +292,9 @@ pub struct EthApiInner<N: RpcNodeCore, Rpc: RpcConvert> {
 
     /// Whether to force upcasting EIP-4844 blob sidecars to EIP-7594 format when Osaka is active.
     force_blob_sidecar_upcasting: bool,
+
+    /// Experimental same-head state cache handle (`None` = disabled).
+    state_cache: Option<RpcStateCacheHandle>,
 }
 
 impl<N, Rpc> EthApiInner<N, Rpc>
@@ -317,6 +325,7 @@ where
         send_raw_transaction_sync_timeout: Duration,
         evm_memory_limit: u64,
         force_blob_sidecar_upcasting: bool,
+        state_cache: Option<RpcStateCacheHandle>,
     ) -> Self {
         let signers = parking_lot::RwLock::new(Default::default());
         // get the block number of the latest block
@@ -363,6 +372,7 @@ where
             blob_sidecar_converter: BlobSidecarConverter::new(),
             evm_memory_limit,
             force_blob_sidecar_upcasting,
+            state_cache,
         }
     }
 }
@@ -388,6 +398,12 @@ where
     #[inline]
     pub const fn cache(&self) -> &EthStateCache<N::Primitives> {
         &self.eth_cache
+    }
+
+    /// Returns the experimental same-head state cache handle, if enabled.
+    #[inline]
+    pub const fn state_cache(&self) -> Option<&RpcStateCacheHandle> {
+        self.state_cache.as_ref()
     }
 
     /// Returns a handle to the pending block.

@@ -10,9 +10,12 @@ use reth_rpc_eth_api::{
     helpers::pending_block::PendingEnvBuilder, node::RpcNodeCoreAdapter, RpcNodeCore,
 };
 use reth_rpc_eth_types::{
-    builder::config::PendingBlockKind, fee_history::fee_history_cache_new_blocks_task,
-    receipt::EthReceiptConverter, EthStateCache, EthStateCacheConfig, FeeHistoryCache,
-    FeeHistoryCacheConfig, ForwardConfig, GasCap, GasPriceOracle, GasPriceOracleConfig,
+    builder::config::PendingBlockKind,
+    fee_history::fee_history_cache_new_blocks_task,
+    receipt::EthReceiptConverter,
+    state_cache::{state_cache_new_heads_task, RpcStateCacheConfig, RpcStateCacheHandle},
+    EthStateCache, EthStateCacheConfig, FeeHistoryCache, FeeHistoryCacheConfig, ForwardConfig,
+    GasCap, GasPriceOracle, GasPriceOracleConfig,
 };
 use reth_rpc_server_types::constants::{
     DEFAULT_ETH_PROOF_WINDOW, DEFAULT_MAX_BLOCKING_IO_REQUEST, DEFAULT_MAX_SIMULATE_BLOCKS,
@@ -547,6 +550,18 @@ where
         });
         let fee_history_cache =
             FeeHistoryCache::<HeaderTy<N::Primitives>>::new(fee_history_cache_config);
+
+        let state_cache_config = RpcStateCacheConfig::from_env();
+        let state_cache = state_cache_config.enabled().then(|| {
+            let handle = RpcStateCacheHandle::new(state_cache_config);
+            let events = provider.canonical_state_stream();
+            let task_handle = handle.clone();
+            task_spawner.spawn_critical_task("rpc state cache head task", async move {
+                state_cache_new_heads_task(task_handle, events).await;
+            });
+            handle
+        });
+
         let new_canonical_blocks = provider.canonical_state_stream();
         let fhc = fee_history_cache.clone();
         let cache = eth_cache.clone();
@@ -584,6 +599,7 @@ where
             send_raw_transaction_sync_timeout,
             evm_memory_limit,
             force_blob_sidecar_upcasting,
+            state_cache,
         )
     }
 

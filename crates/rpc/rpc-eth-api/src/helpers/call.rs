@@ -654,6 +654,12 @@ pub trait Call:
         let at = at.into();
         self.spawn_blocking_io_fut(async move |this| {
             let state = this.state_at_block_id(at).await?;
+            // The cache sits below the per-call revm `State` overlay, so call
+            // and block overrides can never enter the shared generation.
+            let state = match this.rpc_state_cache() {
+                Some(handle) => handle.wrap_state_provider(&at, state),
+                None => state,
+            };
             let db = State::builder()
                 .with_database(StateProviderDatabase::new(StateProviderTraitObjWrapper(state)))
                 .build();

@@ -6,7 +6,7 @@ use reth_evm::ConfigureEvm;
 use reth_network_api::NetworkInfo;
 use reth_node_api::{FullNodeComponents, NodePrimitives, PrimitivesTy};
 use reth_primitives_traits::{BlockTy, HeaderTy, ReceiptTy, TxTy};
-use reth_rpc_eth_types::EthStateCache;
+use reth_rpc_eth_types::{state_cache::RpcStateCacheHandle, EthStateCache};
 use reth_storage_api::{
     BalProvider, BlockReader, BlockReaderIdExt, PruneCheckpointReader, StageCheckpointReader,
     StateProviderFactory,
@@ -101,6 +101,13 @@ where
 pub trait RpcNodeCoreExt: RpcNodeCore<Provider: BlockReader> {
     /// Returns handle to RPC cache service.
     fn cache(&self) -> &EthStateCache<Self::Primitives>;
+
+    /// Returns the experimental same-head state cache handle, if enabled.
+    ///
+    /// Defaults to `None` (cache disabled) so implementors opt in explicitly.
+    fn rpc_state_cache(&self) -> Option<&RpcStateCacheHandle> {
+        None
+    }
 }
 
 /// An adapter that allows to construct [`RpcNodeCore`] from components.
