@@ -1,0 +1,12 @@
+//! Experimental same-head semantic state cache for `eth_call`-family RPCs.
+//!
+//! See `docs/2026-07-15-same-head-state-cache-shadow-design.md` in the parent
+//! project for the full design. Summary: every non-pending call is already
+//! resolved to an exact block hash; calls whose hash matches the currently
+//! published cache generation share a read-through cache of accounts, storage,
+//! bytecode, and block hashes. `shadow` mode fills and verifies but always
+//! serves provider values; `serve` mode serves cache hits.
+
+pub mod config;
+
+pub use config::{RpcStateCacheConfig, StateCacheMode};

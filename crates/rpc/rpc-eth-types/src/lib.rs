@@ -10,6 +10,10 @@
 
 // `url` is needed for serde support on `reqwest::Url`
 use url as _;
+// These dependencies back later layers of the experimental state cache module.
+use parking_lot as _;
+use reth_execution_cache as _;
+use reth_trie_common as _;
 
 pub mod block;
 pub mod builder;
@@ -23,6 +27,7 @@ pub mod logs_utils;
 pub mod pending_block;
 pub mod receipt;
 pub mod simulate;
+pub mod state_cache;
 pub mod transaction;
 pub mod tx_forward;
 pub mod utils;
