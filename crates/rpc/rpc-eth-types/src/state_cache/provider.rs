@@ -599,4 +599,49 @@ mod tests {
         assert_eq!(wrapper.block_hash(9).unwrap(), Some(B256::repeat_byte(0xab)));
         assert_eq!(handle.stats().block_hash_hits.load(Ordering::Relaxed), 1);
     }
+
+    #[test]
+    fn shadow_returns_provider_truth_and_flags_mismatch() {
+        let handle = test_handle(StateCacheMode::Shadow);
+        let address = Address::random();
+        let poisoned = Account { nonce: 9, balance: U256::from(9), bytecode_hash: None };
+        let wrapper = pinned(&handle, MockEthProvider::default());
+        wrapper.generation.cache.insert_account(address, Some(poisoned));
+
+        let got = wrapper.basic_account(&address).unwrap();
+        assert_eq!(got, None, "shadow must always serve provider truth");
+        assert_eq!(handle.stats().shadow_mismatches.load(Ordering::Relaxed), 1);
+        assert_eq!(handle.stats().account_hits.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn shadow_fill_then_clean_hit_has_no_mismatch() {
+        let handle = test_handle(StateCacheMode::Shadow);
+        let address = Address::random();
+        let provider = MockEthProvider::default();
+        provider.add_account(address, ExtendedAccount::new(5, U256::from(500)));
+        let wrapper = pinned(&handle, provider);
+
+        let first = wrapper.basic_account(&address).unwrap();
+        let second = wrapper.basic_account(&address).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(handle.stats().account_misses.load(Ordering::Relaxed), 1);
+        assert_eq!(handle.stats().account_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(handle.stats().shadow_mismatches.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn shadow_storage_zero_vs_absent_is_not_a_mismatch() {
+        let handle = test_handle(StateCacheMode::Shadow);
+        let address = Address::random();
+        let provider = MockEthProvider::default();
+        provider.add_account(address, ExtendedAccount::new(0, U256::ZERO));
+        let wrapper = pinned(&handle, provider);
+        let slot: alloy_primitives::StorageKey = B256::random().into();
+
+        assert_eq!(wrapper.storage(address, slot).unwrap(), None);
+        assert_eq!(wrapper.storage(address, slot).unwrap(), None);
+        assert_eq!(handle.stats().shadow_mismatches.load(Ordering::Relaxed), 0);
+        assert_eq!(handle.stats().storage_hits.load(Ordering::Relaxed), 1);
+    }
 }

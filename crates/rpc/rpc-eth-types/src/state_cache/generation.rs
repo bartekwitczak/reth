@@ -3,7 +3,9 @@
 use super::{
     config::{RpcStateCacheConfig, StateCacheMode},
     metrics::{StateCacheMetrics, StateCacheStats},
+    provider::RpcCachedStateProvider,
 };
+use alloy_eips::BlockId;
 use alloy_primitives::{
     map::{HashMap, HashSet},
     B256,
@@ -12,8 +14,9 @@ use metrics::Gauge;
 use parking_lot::{Mutex, RwLock};
 use reth_execution_cache::ExecutionCache;
 use reth_primitives_traits::Bytecode;
+use reth_storage_api::StateProviderBox;
 use schnellru::{ByLength, LruMap};
-use std::sync::Arc;
+use std::sync::{atomic::Ordering, Arc};
 
 /// Cap on cached block hashes per generation (the `BLOCKHASH` window is 256).
 const MAX_BLOCK_HASHES_PER_GENERATION: usize = 1024;
@@ -175,6 +178,25 @@ impl RpcStateCacheHandle {
     pub fn code_lru_insert(&self, code_hash: B256, code: Bytecode) {
         self.0.code_lru.lock().insert(code_hash, code);
     }
+
+    /// Wraps a per-call state provider in the cache if the request's resolved
+    /// block hash matches the current generation; otherwise returns it
+    /// untouched (never mixed-state reads — spec correctness rule 1).
+    pub fn wrap_state_provider(&self, at: &BlockId, state: StateProviderBox) -> StateProviderBox {
+        let Some(hash) = at.as_block_hash() else {
+            self.0.stats.bypass_no_hash.fetch_add(1, Ordering::Relaxed);
+            self.0.metrics.requests_bypass_no_hash_total.increment(1);
+            return state
+        };
+        let Some(generation) = self.generation_for(hash) else {
+            self.0.stats.bypass_head_mismatch.fetch_add(1, Ordering::Relaxed);
+            self.0.metrics.requests_bypass_head_mismatch_total.increment(1);
+            return state
+        };
+        self.0.stats.pinned.fetch_add(1, Ordering::Relaxed);
+        self.0.metrics.requests_pinned_total.increment(1);
+        Box::new(RpcCachedStateProvider::new(state, generation, self.clone()))
+    }
 }
 
 #[cfg(test)]
@@ -250,5 +272,29 @@ mod tests {
         handle.code_lru_insert(code_hash, code.clone());
         handle.publish(B256::random(), 2, PublishCause::Commit);
         assert_eq!(handle.code_lru_get(&code_hash), Some(code));
+    }
+
+    #[test]
+    fn wrap_dispositions() {
+        use alloy_eips::BlockId;
+        use reth_provider::test_utils::MockEthProvider;
+        use reth_storage_api::StateProviderBox;
+        use std::sync::atomic::Ordering;
+
+        let handle = test_handle();
+        let head = B256::random();
+        handle.publish(head, 1, PublishCause::Commit);
+
+        let state: StateProviderBox = Box::new(MockEthProvider::default());
+        let _ = handle.wrap_state_provider(&BlockId::latest(), state);
+        assert_eq!(handle.stats().bypass_no_hash.load(Ordering::Relaxed), 1);
+
+        let state: StateProviderBox = Box::new(MockEthProvider::default());
+        let _ = handle.wrap_state_provider(&BlockId::hash(B256::random()), state);
+        assert_eq!(handle.stats().bypass_head_mismatch.load(Ordering::Relaxed), 1);
+
+        let state: StateProviderBox = Box::new(MockEthProvider::default());
+        let _ = handle.wrap_state_provider(&BlockId::hash(head), state);
+        assert_eq!(handle.stats().pinned.load(Ordering::Relaxed), 1);
     }
 }
