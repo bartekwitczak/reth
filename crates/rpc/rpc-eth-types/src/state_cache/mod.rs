@@ -10,7 +10,9 @@
 pub mod config;
 pub mod generation;
 pub mod metrics;
+pub mod provider;
 
 pub use config::{RpcStateCacheConfig, StateCacheMode};
 pub use generation::{Generation, PublishCause, RpcStateCacheHandle};
 pub use metrics::{ReadKind, StateCacheMetrics, StateCacheStats};
+pub use provider::RpcCachedStateProvider;

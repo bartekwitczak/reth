@@ -10,9 +10,6 @@
 
 // `url` is needed for serde support on `reqwest::Url`
 use url as _;
-// This dependency backs a later layer of the experimental state cache module.
-use reth_trie_common as _;
-
 pub mod block;
 pub mod builder;
 pub mod cache;
