@@ -8,7 +8,9 @@
 //! serves provider values; `serve` mode serves cache hits.
 
 pub mod config;
+pub mod generation;
 pub mod metrics;
 
 pub use config::{RpcStateCacheConfig, StateCacheMode};
+pub use generation::{Generation, PublishCause, RpcStateCacheHandle};
 pub use metrics::{ReadKind, StateCacheMetrics, StateCacheStats};
