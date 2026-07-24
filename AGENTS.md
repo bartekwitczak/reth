@@ -6,6 +6,11 @@ This guide provides comprehensive instructions for AI agents working on the Reth
 
 Reth is a high-performance Ethereum execution client written in Rust, focusing on modularity, performance, and contributor-friendliness. The codebase is organized into well-defined crates with clear boundaries and responsibilities.
 
+## Local Project Context
+
+- The running test server intentionally uses Reth v2.3.0. The RPC state-cache MVP branch was moved back by 220 upstream commits so its effective changes are isolated to the cache work. Do not treat the older base as a version or rollout concern, and do not recommend rebasing it forward unless the user asks.
+- The server runs the user's custom Reth client in Docker and is dedicated solely to testing. It has no customers or external customer traffic.
+
 ## Architecture Overview
 
 ### Core Components

@@ -15,11 +15,11 @@ pub const TIMING_SAMPLE_ENV: &str = "RETH_RPC_STATE_CACHE_TIMING_SAMPLE";
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StateCacheMode {
     /// Cache disabled entirely; requests take the unmodified path.
-    #[default]
     Off,
     /// Fill and verify against the provider, but always serve provider values.
     Shadow,
     /// Serve cache hits; fill on miss.
+    #[default]
     Serve,
 }
 
@@ -52,7 +52,7 @@ pub struct RpcStateCacheConfig {
 impl Default for RpcStateCacheConfig {
     fn default() -> Self {
         Self {
-            mode: StateCacheMode::Off,
+            mode: StateCacheMode::Serve,
             generation_bytes: 4 * 1024 * 1024 * 1024,
             code_lru_entries: 32_768,
             timing_sample_rate: 16,
@@ -120,13 +120,13 @@ mod tests {
     }
 
     #[test]
-    fn defaults_when_unset() {
+    fn defaults_to_serve_when_unset() {
         let cfg = RpcStateCacheConfig::from_lookup(|_| None);
-        assert_eq!(cfg.mode, StateCacheMode::Off);
+        assert_eq!(cfg.mode, StateCacheMode::Serve);
         assert_eq!(cfg.generation_bytes, 4 * 1024 * 1024 * 1024);
         assert_eq!(cfg.code_lru_entries, 32_768);
         assert_eq!(cfg.timing_sample_rate, 16);
-        assert!(!cfg.enabled());
+        assert!(cfg.enabled());
     }
 
     #[test]
@@ -148,7 +148,7 @@ mod tests {
             (MODE_ENV, "bogus"),
             (BYTES_ENV, "not-a-number"),
         ]));
-        assert_eq!(cfg.mode, StateCacheMode::Off);
+        assert_eq!(cfg.mode, StateCacheMode::Serve);
         assert_eq!(cfg.generation_bytes, 4 * 1024 * 1024 * 1024);
     }
 
