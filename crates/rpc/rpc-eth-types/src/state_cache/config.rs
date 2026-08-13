@@ -10,6 +10,8 @@ pub const BYTES_ENV: &str = "RETH_RPC_STATE_CACHE_BYTES";
 pub const CODE_ENTRIES_ENV: &str = "RETH_RPC_STATE_CACHE_CODE_ENTRIES";
 /// Env var for the provider-read timing sample rate (time 1 in N reads).
 pub const TIMING_SAMPLE_ENV: &str = "RETH_RPC_STATE_CACHE_TIMING_SAMPLE";
+/// Env var enabling per-call diagnostic instrumentation: `1`, `true`, or `yes`.
+pub const DEBUG_ENV: &str = "RETH_RPC_STATE_CACHE_DEBUG";
 
 /// Operating mode of the RPC state cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -47,6 +49,10 @@ pub struct RpcStateCacheConfig {
     pub code_lru_entries: u32,
     /// Time 1 in N provider reads (>= 1).
     pub timing_sample_rate: u64,
+    /// Whether to collect per-call diagnostics: distinct-key tracking and provider-read
+    /// timing. Off by default — it costs a hash-set insert on every state read and a clock
+    /// read on sampled reads, which is worth paying while measuring and not otherwise.
+    pub debug: bool,
 }
 
 impl Default for RpcStateCacheConfig {
@@ -56,6 +62,7 @@ impl Default for RpcStateCacheConfig {
             generation_bytes: 4 * 1024 * 1024 * 1024,
             code_lru_entries: 32_768,
             timing_sample_rate: 16,
+            debug: false,
         }
     }
 }
@@ -100,6 +107,9 @@ impl RpcStateCacheConfig {
                     tracing::warn!(target: "rpc::state_cache", raw, "ignoring invalid sample rate")
                 }
             }
+        }
+        if let Some(raw) = get(DEBUG_ENV) {
+            cfg.debug = matches!(raw.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes");
         }
         cfg.timing_sample_rate = cfg.timing_sample_rate.max(1);
         cfg
@@ -150,6 +160,16 @@ mod tests {
         ]));
         assert_eq!(cfg.mode, StateCacheMode::Serve);
         assert_eq!(cfg.generation_bytes, 4 * 1024 * 1024 * 1024);
+    }
+
+    #[test]
+    fn debug_is_off_unless_explicitly_enabled() {
+        assert!(!RpcStateCacheConfig::from_lookup(|_| None).debug);
+        assert!(RpcStateCacheConfig::from_lookup(lookup(&[(DEBUG_ENV, "1")])).debug);
+        assert!(RpcStateCacheConfig::from_lookup(lookup(&[(DEBUG_ENV, "true")])).debug);
+        assert!(RpcStateCacheConfig::from_lookup(lookup(&[(DEBUG_ENV, "TRUE")])).debug);
+        assert!(!RpcStateCacheConfig::from_lookup(lookup(&[(DEBUG_ENV, "0")])).debug);
+        assert!(!RpcStateCacheConfig::from_lookup(lookup(&[(DEBUG_ENV, "nonsense")])).debug);
     }
 
     #[test]

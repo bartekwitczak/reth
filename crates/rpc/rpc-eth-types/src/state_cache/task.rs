@@ -54,6 +54,7 @@ mod tests {
             generation_bytes: 1_000,
             code_lru_entries: 4,
             timing_sample_rate: 1,
+            debug: false,
         });
         let events = subscriptions.canonical_state_stream();
         let worker = tokio::spawn(state_cache_new_heads_task(handle.clone(), events));

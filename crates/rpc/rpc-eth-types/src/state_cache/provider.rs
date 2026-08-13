@@ -9,7 +9,7 @@ use super::{
 use alloy_primitives::{map::HashSet, Address, BlockNumber, Bytes, StorageKey, StorageValue, B256};
 use reth_errors::{ProviderError, ProviderResult};
 use reth_execution_cache::CachedStatus;
-use reth_primitives_traits::{Account, Bytecode};
+use reth_primitives_traits::{Account, Bytecode, FastInstant as Instant};
 use reth_storage_api::{
     AccountReader, BlockHashReader, BytecodeReader, HashedPostStateProvider, StateProofProvider,
     StateProvider, StateRootProvider, StorageRootProvider,
@@ -22,7 +22,6 @@ use revm::database::BundleState;
 use std::{
     cell::{Cell, RefCell},
     sync::Arc,
-    time::Instant,
 };
 
 /// Caps for per-call distinct-key tracking (protects giant simulations).
@@ -33,6 +32,24 @@ const MAX_DISTINCT_SLOTS: usize = 65_536;
 /// thread; the wrapper is `Send` but never shared (`StateProviderBox` is not `Sync`).
 #[derive(Debug)]
 struct CallCounters {
+    tally: CallTally,
+    /// Present only when `RETH_RPC_STATE_CACHE_DEBUG` is set. Boxed so the default path
+    /// carries one null pointer instead of two hash sets it will never fill.
+    debug: Option<Box<DebugCounters>>,
+}
+
+impl CallCounters {
+    fn new(debug: bool) -> Self {
+        Self {
+            tally: CallTally::default(),
+            debug: debug.then(|| Box::new(DebugCounters::default())),
+        }
+    }
+}
+
+/// Diagnostic counters collected only when debug instrumentation is enabled.
+#[derive(Debug)]
+struct DebugCounters {
     started: Instant,
     /// Provider reads issued (drives timing sampling; hits skip this in serve mode).
     reads_seen: Cell<u64>,
@@ -42,10 +59,9 @@ struct CallCounters {
     distinct_accounts: RefCell<HashSet<Address>>,
     distinct_slots: RefCell<HashSet<(Address, StorageKey)>>,
     overflowed: Cell<bool>,
-    tally: CallTally,
 }
 
-impl Default for CallCounters {
+impl Default for DebugCounters {
     fn default() -> Self {
         Self {
             started: Instant::now(),
@@ -55,7 +71,6 @@ impl Default for CallCounters {
             distinct_accounts: RefCell::new(HashSet::default()),
             distinct_slots: RefCell::new(HashSet::default()),
             overflowed: Cell::new(false),
-            tally: CallTally::default(),
         }
     }
 }
@@ -77,25 +92,27 @@ pub struct RpcCachedStateProvider<S> {
 impl<S> RpcCachedStateProvider<S> {
     /// Wraps `inner`, pinning `generation` for this call's lifetime.
     pub fn new(inner: S, generation: Arc<Generation>, handle: RpcStateCacheHandle) -> Self {
-        Self { inner, generation, handle, call: CallCounters::default() }
+        let call = CallCounters::new(handle.config().debug);
+        Self { inner, generation, handle, call }
     }
 
-    /// Runs a provider read, sampling its duration 1-in-N.
+    /// Runs a provider read, sampling its duration 1-in-N when diagnostics are enabled.
     fn timed<T>(
         &self,
         kind: ReadKind,
         read: impl FnOnce() -> ProviderResult<T>,
     ) -> ProviderResult<T> {
-        let n = self.call.reads_seen.get();
-        self.call.reads_seen.set(n + 1);
+        let Some(debug) = self.call.debug.as_deref() else { return read() };
+        let n = debug.reads_seen.get();
+        debug.reads_seen.set(n + 1);
         let rate = self.handle.config().timing_sample_rate;
         if n.is_multiple_of(rate) {
             let start = Instant::now();
             let out = read();
             let nanos = start.elapsed().as_nanos() as u64;
-            self.call
+            debug
                 .provider_nanos
-                .set(self.call.provider_nanos.get().saturating_add(nanos.saturating_mul(rate)));
+                .set(debug.provider_nanos.get().saturating_add(nanos.saturating_mul(rate)));
             self.handle
                 .metrics()
                 .duration_histogram(kind)
@@ -107,12 +124,16 @@ impl<S> RpcCachedStateProvider<S> {
     }
 
     fn record_hit(&self, kind: ReadKind) {
-        self.call.logical_reads.set(self.call.logical_reads.get() + 1);
+        if let Some(debug) = self.call.debug.as_deref() {
+            debug.logical_reads.set(debug.logical_reads.get() + 1);
+        }
         self.call.tally.record_hit(kind);
     }
 
     fn record_miss(&self, kind: ReadKind) {
-        self.call.logical_reads.set(self.call.logical_reads.get() + 1);
+        if let Some(debug) = self.call.debug.as_deref() {
+            debug.logical_reads.set(debug.logical_reads.get() + 1);
+        }
         self.call.tally.record_miss(kind);
     }
 
@@ -136,20 +157,22 @@ impl<S> RpcCachedStateProvider<S> {
     }
 
     fn note_distinct_account(&self, address: Address) {
-        let mut set = self.call.distinct_accounts.borrow_mut();
+        let Some(debug) = self.call.debug.as_deref() else { return };
+        let mut set = debug.distinct_accounts.borrow_mut();
         if set.len() < MAX_DISTINCT_ACCOUNTS || set.contains(&address) {
             set.insert(address);
         } else {
-            self.call.overflowed.set(true);
+            debug.overflowed.set(true);
         }
     }
 
     fn note_distinct_slot(&self, address: Address, key: StorageKey) {
-        let mut set = self.call.distinct_slots.borrow_mut();
+        let Some(debug) = self.call.debug.as_deref() else { return };
+        let mut set = debug.distinct_slots.borrow_mut();
         if set.len() < MAX_DISTINCT_SLOTS || set.contains(&(address, key)) {
             set.insert((address, key));
         } else {
-            self.call.overflowed.set(true);
+            debug.overflowed.set(true);
         }
     }
 
@@ -161,19 +184,20 @@ impl<S> RpcCachedStateProvider<S> {
 impl<S> Drop for RpcCachedStateProvider<S> {
     fn drop(&mut self) {
         self.flush_call_metrics();
+        let Some(debug) = self.call.debug.as_deref() else { return };
         let metrics = self.handle.metrics();
-        let reads = self.call.logical_reads.get();
+        let reads = debug.logical_reads.get();
         metrics.call_reads.record(reads as f64);
-        metrics.call_distinct_accounts.record(self.call.distinct_accounts.borrow().len() as f64);
-        metrics.call_distinct_storage_slots.record(self.call.distinct_slots.borrow().len() as f64);
-        if self.call.overflowed.get() {
+        metrics.call_distinct_accounts.record(debug.distinct_accounts.borrow().len() as f64);
+        metrics.call_distinct_storage_slots.record(debug.distinct_slots.borrow().len() as f64);
+        if debug.overflowed.get() {
             metrics.call_distinct_overflow_total.increment(1);
         }
-        let wall = self.call.started.elapsed().as_nanos() as u64;
+        let wall = debug.started.elapsed().as_nanos() as u64;
         if wall > 0 && reads > 0 {
             metrics
                 .call_provider_time_share
-                .record((self.call.provider_nanos.get() as f64 / wall as f64).min(1.0));
+                .record((debug.provider_nanos.get() as f64 / wall as f64).min(1.0));
         }
     }
 }
@@ -475,13 +499,18 @@ mod tests {
     use reth_provider::test_utils::{ExtendedAccount, MockEthProvider};
     use std::sync::atomic::Ordering;
 
-    pub(super) fn test_handle(mode: StateCacheMode) -> RpcStateCacheHandle {
+    fn test_handle_with_debug(mode: StateCacheMode, debug: bool) -> RpcStateCacheHandle {
         RpcStateCacheHandle::new(RpcStateCacheConfig {
             mode,
             generation_bytes: 1_000,
             code_lru_entries: 16,
             timing_sample_rate: 1,
+            debug,
         })
+    }
+
+    pub(super) fn test_handle(mode: StateCacheMode) -> RpcStateCacheHandle {
+        test_handle_with_debug(mode, false)
     }
 
     pub(super) fn pinned(
@@ -697,5 +726,36 @@ mod tests {
             "the Drop flush must not double-count an already-flushed call"
         );
         assert_eq!(handle.stats().account_hits.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn diagnostics_allocate_only_in_debug_mode() {
+        let address = Address::random();
+        let slot: alloy_primitives::StorageKey = B256::random();
+        let value = U256::from(9);
+
+        // Populate the account so `storage` exercises a real read rather than a provider error.
+        let seeded = || {
+            let provider = MockEthProvider::default();
+            provider.add_account(
+                address,
+                ExtendedAccount::new(0, U256::ZERO).extend_storage([(slot, value)]),
+            );
+            provider
+        };
+
+        let lean = test_handle_with_debug(StateCacheMode::Serve, false);
+        let quiet = pinned(&lean, seeded());
+        let _ = quiet.basic_account(&address).unwrap();
+        let _ = quiet.storage(address, slot).unwrap();
+        assert!(quiet.call.debug.is_none(), "default path must not build the diagnostic sets");
+
+        let loud = test_handle_with_debug(StateCacheMode::Serve, true);
+        let noisy = pinned(&loud, seeded());
+        let _ = noisy.basic_account(&address).unwrap();
+        let _ = noisy.storage(address, slot).unwrap();
+        let debug = noisy.call.debug.as_deref().expect("debug mode tracks diagnostics");
+        assert_eq!(debug.distinct_accounts.borrow().len(), 1);
+        assert_eq!(debug.distinct_slots.borrow().len(), 1);
     }
 }
