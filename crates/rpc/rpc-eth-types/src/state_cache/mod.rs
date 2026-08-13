@@ -7,12 +7,14 @@
 //! bytecode, and block hashes. `shadow` mode fills and verifies but always
 //! serves provider values; `serve` mode serves cache hits.
 
+pub mod code_cache;
 pub mod config;
 pub mod generation;
 pub mod metrics;
 pub mod provider;
 pub mod task;
 
+pub use code_cache::ShardedCodeCache;
 pub use config::{RpcStateCacheConfig, StateCacheMode};
 pub use generation::{Generation, PublishCause, RpcStateCacheHandle};
 pub use metrics::{CallTally, ReadKind, StateCacheMetrics, StateCacheStats};

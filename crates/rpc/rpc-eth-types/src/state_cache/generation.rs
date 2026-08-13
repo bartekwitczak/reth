@@ -1,6 +1,7 @@
 //! Per-head cache generations and the shared handle that publishes them.
 
 use super::{
+    code_cache::ShardedCodeCache,
     config::{RpcStateCacheConfig, StateCacheMode},
     metrics::{StateCacheMetrics, StateCacheStats},
     provider::RpcCachedStateProvider,
@@ -15,7 +16,6 @@ use parking_lot::{Mutex, RwLock};
 use reth_execution_cache::ExecutionCache;
 use reth_primitives_traits::Bytecode;
 use reth_storage_api::StateProviderBox;
-use schnellru::{ByLength, LruMap};
 use std::sync::{atomic::Ordering, Arc};
 
 /// Cap on cached block hashes per generation (the `BLOCKHASH` window is 256).
@@ -111,7 +111,7 @@ struct HandleInner {
     metrics: StateCacheMetrics,
     stats: Arc<StateCacheStats>,
     slot: RwLock<Option<Arc<Generation>>>,
-    code_lru: Mutex<LruMap<B256, Bytecode, ByLength>>,
+    code_cache: ShardedCodeCache,
 }
 
 impl RpcStateCacheHandle {
@@ -121,7 +121,7 @@ impl RpcStateCacheHandle {
             metrics: StateCacheMetrics::default(),
             stats: Arc::new(StateCacheStats::default()),
             slot: RwLock::new(None),
-            code_lru: Mutex::new(LruMap::new(ByLength::new(config.code_lru_entries))),
+            code_cache: ShardedCodeCache::new(config.code_lru_entries),
             config,
         }))
     }
@@ -169,14 +169,14 @@ impl RpcStateCacheHandle {
         self.0.slot.read().as_ref().filter(|g| g.head_hash == hash).cloned()
     }
 
-    /// Looks up positive bytecode in the global content-addressed LRU.
+    /// Looks up positive bytecode in the global content-addressed cache.
     pub fn code_lru_get(&self, code_hash: &B256) -> Option<Bytecode> {
-        self.0.code_lru.lock().get(code_hash).cloned()
+        self.0.code_cache.get(code_hash)
     }
 
-    /// Inserts positive bytecode into the global content-addressed LRU.
+    /// Inserts positive bytecode into the global content-addressed cache.
     pub fn code_lru_insert(&self, code_hash: B256, code: Bytecode) {
-        self.0.code_lru.lock().insert(code_hash, code);
+        self.0.code_cache.insert(code_hash, code)
     }
 
     /// Wraps a per-call state provider in the cache if the request's resolved
