@@ -2,7 +2,10 @@
 
 use metrics::{Counter, Gauge, Histogram};
 use reth_metrics::Metrics;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::{
+    cell::Cell,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 /// The kind of state value being read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -15,6 +18,21 @@ pub enum ReadKind {
     Code,
     /// Block hash by number (`BLOCKHASH`).
     BlockHash,
+}
+
+impl ReadKind {
+    /// Every kind, in [`Self::index`] order.
+    pub(crate) const ALL: [Self; 4] = [Self::Account, Self::Storage, Self::Code, Self::BlockHash];
+
+    /// Dense index into the array-backed per-call tally.
+    pub(crate) const fn index(self) -> usize {
+        match self {
+            Self::Account => 0,
+            Self::Storage => 1,
+            Self::Code => 2,
+            Self::BlockHash => 3,
+        }
+    }
 }
 
 /// Prometheus metrics for the RPC state cache.
@@ -78,23 +96,23 @@ pub struct StateCacheMetrics {
 }
 
 impl StateCacheMetrics {
-    /// Records a cache hit for the given kind.
-    pub fn record_hit(&self, kind: ReadKind) {
+    /// The hit counter for the given kind.
+    pub const fn counter_hit(&self, kind: ReadKind) -> &Counter {
         match kind {
-            ReadKind::Account => self.account_hits_total.increment(1),
-            ReadKind::Storage => self.storage_hits_total.increment(1),
-            ReadKind::Code => self.code_hits_total.increment(1),
-            ReadKind::BlockHash => self.block_hash_hits_total.increment(1),
+            ReadKind::Account => &self.account_hits_total,
+            ReadKind::Storage => &self.storage_hits_total,
+            ReadKind::Code => &self.code_hits_total,
+            ReadKind::BlockHash => &self.block_hash_hits_total,
         }
     }
 
-    /// Records a cache miss for the given kind.
-    pub fn record_miss(&self, kind: ReadKind) {
+    /// The miss counter for the given kind.
+    pub const fn counter_miss(&self, kind: ReadKind) -> &Counter {
         match kind {
-            ReadKind::Account => self.account_misses_total.increment(1),
-            ReadKind::Storage => self.storage_misses_total.increment(1),
-            ReadKind::Code => self.code_misses_total.increment(1),
-            ReadKind::BlockHash => self.block_hash_misses_total.increment(1),
+            ReadKind::Account => &self.account_misses_total,
+            ReadKind::Storage => &self.storage_misses_total,
+            ReadKind::Code => &self.code_misses_total,
+            ReadKind::BlockHash => &self.block_hash_misses_total,
         }
     }
 
@@ -140,26 +158,75 @@ pub struct StateCacheStats {
 }
 
 impl StateCacheStats {
-    /// Records a hit for the given kind.
-    pub fn record_hit(&self, kind: ReadKind) {
-        let counter = match kind {
+    /// The hit counter for the given kind.
+    pub const fn counter_hit(&self, kind: ReadKind) -> &AtomicU64 {
+        match kind {
             ReadKind::Account => &self.account_hits,
             ReadKind::Storage => &self.storage_hits,
             ReadKind::Code => &self.code_hits,
             ReadKind::BlockHash => &self.block_hash_hits,
-        };
-        counter.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
-    /// Records a miss for the given kind.
-    pub fn record_miss(&self, kind: ReadKind) {
-        let counter = match kind {
+    /// The miss counter for the given kind.
+    pub const fn counter_miss(&self, kind: ReadKind) -> &AtomicU64 {
+        match kind {
             ReadKind::Account => &self.account_misses,
             ReadKind::Storage => &self.storage_misses,
             ReadKind::Code => &self.code_misses,
             ReadKind::BlockHash => &self.block_hash_misses,
-        };
-        counter.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Per-call hit/miss accumulator.
+///
+/// [`StateCacheMetrics`] and [`StateCacheStats`] are single instances shared by every worker
+/// thread, so a counter incremented per state read turns one cache line into a machine-wide
+/// serialization point — the line must be taken exclusively by each core in turn, which caps
+/// throughput at a level that does not improve with more cores. A call counts into
+/// thread-local cells and publishes once, trading ~300 shared writes per call for at most 16.
+///
+/// Not `Sync`: a call runs on one blocking thread and its provider wrapper is never shared.
+#[derive(Debug, Default)]
+pub struct CallTally {
+    hits: [Cell<u64>; 4],
+    misses: [Cell<u64>; 4],
+}
+
+impl CallTally {
+    /// Counts a cache hit for `kind`.
+    #[inline]
+    pub fn record_hit(&self, kind: ReadKind) {
+        let cell = &self.hits[kind.index()];
+        cell.set(cell.get() + 1);
+    }
+
+    /// Counts a cache miss for `kind`.
+    #[inline]
+    pub fn record_miss(&self, kind: ReadKind) {
+        let cell = &self.misses[kind.index()];
+        cell.set(cell.get() + 1);
+    }
+
+    /// Publishes the tally to the shared counters and resets it to zero.
+    ///
+    /// Resetting keeps this idempotent, so a caller that flushes early does not double-count
+    /// when the call's `Drop` flushes again. Zero counts are skipped: `increment(0)` is still
+    /// a write to a contended line.
+    pub fn drain_into(&self, metrics: &StateCacheMetrics, stats: &StateCacheStats) {
+        for kind in ReadKind::ALL {
+            let hits = self.hits[kind.index()].replace(0);
+            if hits > 0 {
+                metrics.counter_hit(kind).increment(hits);
+                stats.counter_hit(kind).fetch_add(hits, Ordering::Relaxed);
+            }
+            let misses = self.misses[kind.index()].replace(0);
+            if misses > 0 {
+                metrics.counter_miss(kind).increment(misses);
+                stats.counter_miss(kind).fetch_add(misses, Ordering::Relaxed);
+            }
+        }
     }
 }
 
@@ -169,13 +236,13 @@ mod tests {
     use std::sync::atomic::Ordering;
 
     #[test]
-    fn stats_record_by_kind() {
+    fn stats_counters_are_addressed_by_kind() {
         let stats = StateCacheStats::default();
-        stats.record_hit(ReadKind::Account);
-        stats.record_hit(ReadKind::Storage);
-        stats.record_miss(ReadKind::Storage);
-        stats.record_miss(ReadKind::Code);
-        stats.record_hit(ReadKind::BlockHash);
+        stats.counter_hit(ReadKind::Account).fetch_add(1, Ordering::Relaxed);
+        stats.counter_hit(ReadKind::Storage).fetch_add(1, Ordering::Relaxed);
+        stats.counter_miss(ReadKind::Storage).fetch_add(1, Ordering::Relaxed);
+        stats.counter_miss(ReadKind::Code).fetch_add(1, Ordering::Relaxed);
+        stats.counter_hit(ReadKind::BlockHash).fetch_add(1, Ordering::Relaxed);
         assert_eq!(stats.account_hits.load(Ordering::Relaxed), 1);
         assert_eq!(stats.storage_hits.load(Ordering::Relaxed), 1);
         assert_eq!(stats.storage_misses.load(Ordering::Relaxed), 1);
@@ -187,8 +254,35 @@ mod tests {
     #[test]
     fn metrics_construct_and_record() {
         let metrics = StateCacheMetrics::default();
-        metrics.record_hit(ReadKind::Account);
-        metrics.record_miss(ReadKind::Code);
+        metrics.counter_hit(ReadKind::Account).increment(1);
+        metrics.counter_miss(ReadKind::Code).increment(1);
         metrics.duration_histogram(ReadKind::Storage).record(0.001);
+    }
+
+    #[test]
+    fn tally_batches_writes_and_drains_once() {
+        let metrics = StateCacheMetrics::default();
+        let stats = StateCacheStats::default();
+        let tally = CallTally::default();
+
+        for _ in 0..3 {
+            tally.record_hit(ReadKind::Storage);
+        }
+        tally.record_miss(ReadKind::Account);
+
+        assert_eq!(
+            stats.storage_hits.load(Ordering::Relaxed),
+            0,
+            "the whole point is that reads do not touch shared counters"
+        );
+
+        tally.drain_into(&metrics, &stats);
+        assert_eq!(stats.storage_hits.load(Ordering::Relaxed), 3);
+        assert_eq!(stats.account_misses.load(Ordering::Relaxed), 1);
+
+        // Draining resets, so an early flush followed by the Drop flush cannot double-count.
+        tally.drain_into(&metrics, &stats);
+        assert_eq!(stats.storage_hits.load(Ordering::Relaxed), 3);
+        assert_eq!(stats.account_misses.load(Ordering::Relaxed), 1);
     }
 }

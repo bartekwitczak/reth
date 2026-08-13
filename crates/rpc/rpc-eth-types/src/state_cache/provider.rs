@@ -1,7 +1,10 @@
 //! The per-call state provider wrapper implementing shadow and serve modes.
 
 use super::{
-    config::StateCacheMode, generation::Generation, metrics::ReadKind, RpcStateCacheHandle,
+    config::StateCacheMode,
+    generation::Generation,
+    metrics::{CallTally, ReadKind},
+    RpcStateCacheHandle,
 };
 use alloy_primitives::{map::HashSet, Address, BlockNumber, Bytes, StorageKey, StorageValue, B256};
 use reth_errors::{ProviderError, ProviderResult};
@@ -39,6 +42,7 @@ struct CallCounters {
     distinct_accounts: RefCell<HashSet<Address>>,
     distinct_slots: RefCell<HashSet<(Address, StorageKey)>>,
     overflowed: Cell<bool>,
+    tally: CallTally,
 }
 
 impl Default for CallCounters {
@@ -51,6 +55,7 @@ impl Default for CallCounters {
             distinct_accounts: RefCell::new(HashSet::default()),
             distinct_slots: RefCell::new(HashSet::default()),
             overflowed: Cell::new(false),
+            tally: CallTally::default(),
         }
     }
 }
@@ -103,14 +108,12 @@ impl<S> RpcCachedStateProvider<S> {
 
     fn record_hit(&self, kind: ReadKind) {
         self.call.logical_reads.set(self.call.logical_reads.get() + 1);
-        self.handle.metrics().record_hit(kind);
-        self.handle.stats().record_hit(kind);
+        self.call.tally.record_hit(kind);
     }
 
     fn record_miss(&self, kind: ReadKind) {
         self.call.logical_reads.set(self.call.logical_reads.get() + 1);
-        self.handle.metrics().record_miss(kind);
-        self.handle.stats().record_miss(kind);
+        self.call.tally.record_miss(kind);
     }
 
     fn record_mismatch(&self, kind: ReadKind) {
@@ -122,6 +125,14 @@ impl<S> RpcCachedStateProvider<S> {
             head = ?self.generation.head_hash,
             "shadow cache value mismatch — coherence bug"
         );
+    }
+
+    /// Publishes this call's batched hit/miss counts to the shared counters.
+    ///
+    /// Idempotent — the tally resets as it drains, so `Drop` calling it after an explicit
+    /// flush cannot double-count.
+    pub(crate) fn flush_call_metrics(&self) {
+        self.call.tally.drain_into(self.handle.metrics(), self.handle.stats());
     }
 
     fn note_distinct_account(&self, address: Address) {
@@ -149,6 +160,7 @@ impl<S> RpcCachedStateProvider<S> {
 
 impl<S> Drop for RpcCachedStateProvider<S> {
     fn drop(&mut self) {
+        self.flush_call_metrics();
         let metrics = self.handle.metrics();
         let reads = self.call.logical_reads.get();
         metrics.call_reads.record(reads as f64);
@@ -492,6 +504,7 @@ mod tests {
 
         let got = wrapper.basic_account(&address).unwrap();
         assert_eq!(got, Some(account));
+        wrapper.flush_call_metrics();
         assert_eq!(handle.stats().account_hits.load(Ordering::Relaxed), 1);
         assert_eq!(handle.stats().account_misses.load(Ordering::Relaxed), 0);
     }
@@ -506,10 +519,12 @@ mod tests {
 
         let first = wrapper.basic_account(&address).unwrap().expect("account exists");
         assert_eq!(first.nonce, 1);
+        wrapper.flush_call_metrics();
         assert_eq!(handle.stats().account_misses.load(Ordering::Relaxed), 1);
 
         let second = wrapper.basic_account(&address).unwrap().expect("account exists");
         assert_eq!(second, first);
+        wrapper.flush_call_metrics();
         assert_eq!(handle.stats().account_hits.load(Ordering::Relaxed), 1);
     }
 
@@ -521,6 +536,7 @@ mod tests {
 
         assert_eq!(wrapper.basic_account(&address).unwrap(), None);
         assert_eq!(wrapper.basic_account(&address).unwrap(), None);
+        wrapper.flush_call_metrics();
         assert_eq!(handle.stats().account_misses.load(Ordering::Relaxed), 1);
         assert_eq!(handle.stats().account_hits.load(Ordering::Relaxed), 1, "absence is a hit");
     }
@@ -536,6 +552,7 @@ mod tests {
 
         assert_eq!(wrapper.storage(address, slot).unwrap(), None);
         assert_eq!(wrapper.storage(address, slot).unwrap(), None);
+        wrapper.flush_call_metrics();
         assert_eq!(handle.stats().storage_misses.load(Ordering::Relaxed), 1);
         assert_eq!(handle.stats().storage_hits.load(Ordering::Relaxed), 1);
     }
@@ -555,6 +572,7 @@ mod tests {
 
         assert_eq!(wrapper.storage(address, slot).unwrap(), Some(value));
         assert_eq!(wrapper.storage(address, slot).unwrap(), Some(value));
+        wrapper.flush_call_metrics();
         assert_eq!(handle.stats().storage_hits.load(Ordering::Relaxed), 1);
     }
 
@@ -570,11 +588,13 @@ mod tests {
         let wrapper = pinned(&handle, provider);
 
         let first = wrapper.bytecode_by_hash(&code_hash).unwrap().expect("code exists");
+        wrapper.flush_call_metrics();
         assert_eq!(handle.stats().code_misses.load(Ordering::Relaxed), 1);
 
         let wrapper2 = pinned(&handle, MockEthProvider::default());
         let second = wrapper2.bytecode_by_hash(&code_hash).unwrap().expect("code from LRU");
         assert_eq!(second, first);
+        wrapper2.flush_call_metrics();
         assert_eq!(handle.stats().code_hits.load(Ordering::Relaxed), 1);
     }
 
@@ -586,6 +606,7 @@ mod tests {
 
         assert_eq!(wrapper.bytecode_by_hash(&code_hash).unwrap(), None);
         assert_eq!(wrapper.bytecode_by_hash(&code_hash).unwrap(), None);
+        wrapper.flush_call_metrics();
         assert_eq!(handle.stats().code_misses.load(Ordering::Relaxed), 1);
         assert_eq!(handle.stats().code_hits.load(Ordering::Relaxed), 1, "absence is a hit");
         assert!(wrapper.generation.is_code_absent(&code_hash));
@@ -597,6 +618,7 @@ mod tests {
         let wrapper = pinned(&handle, MockEthProvider::default());
         wrapper.generation.insert_block_hash(9, B256::repeat_byte(0xab));
         assert_eq!(wrapper.block_hash(9).unwrap(), Some(B256::repeat_byte(0xab)));
+        wrapper.flush_call_metrics();
         assert_eq!(handle.stats().block_hash_hits.load(Ordering::Relaxed), 1);
     }
 
@@ -610,6 +632,7 @@ mod tests {
 
         let got = wrapper.basic_account(&address).unwrap();
         assert_eq!(got, None, "shadow must always serve provider truth");
+        wrapper.flush_call_metrics();
         assert_eq!(handle.stats().shadow_mismatches.load(Ordering::Relaxed), 1);
         assert_eq!(handle.stats().account_hits.load(Ordering::Relaxed), 1);
     }
@@ -625,6 +648,7 @@ mod tests {
         let first = wrapper.basic_account(&address).unwrap();
         let second = wrapper.basic_account(&address).unwrap();
         assert_eq!(first, second);
+        wrapper.flush_call_metrics();
         assert_eq!(handle.stats().account_misses.load(Ordering::Relaxed), 1);
         assert_eq!(handle.stats().account_hits.load(Ordering::Relaxed), 1);
         assert_eq!(handle.stats().shadow_mismatches.load(Ordering::Relaxed), 0);
@@ -641,7 +665,37 @@ mod tests {
 
         assert_eq!(wrapper.storage(address, slot).unwrap(), None);
         assert_eq!(wrapper.storage(address, slot).unwrap(), None);
+        wrapper.flush_call_metrics();
         assert_eq!(handle.stats().shadow_mismatches.load(Ordering::Relaxed), 0);
         assert_eq!(handle.stats().storage_hits.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn counters_publish_on_flush_not_per_read() {
+        let handle = test_handle(StateCacheMode::Serve);
+        let address = Address::random();
+        let provider = MockEthProvider::default();
+        provider.add_account(address, ExtendedAccount::new(1, U256::from(42)));
+        let wrapper = pinned(&handle, provider);
+
+        let _ = wrapper.basic_account(&address).unwrap();
+        let _ = wrapper.basic_account(&address).unwrap();
+        assert_eq!(
+            handle.stats().account_misses.load(Ordering::Relaxed),
+            0,
+            "reads must not touch the shared counters"
+        );
+
+        wrapper.flush_call_metrics();
+        assert_eq!(handle.stats().account_misses.load(Ordering::Relaxed), 1);
+        assert_eq!(handle.stats().account_hits.load(Ordering::Relaxed), 1);
+
+        drop(wrapper);
+        assert_eq!(
+            handle.stats().account_misses.load(Ordering::Relaxed),
+            1,
+            "the Drop flush must not double-count an already-flushed call"
+        );
+        assert_eq!(handle.stats().account_hits.load(Ordering::Relaxed), 1);
     }
 }
