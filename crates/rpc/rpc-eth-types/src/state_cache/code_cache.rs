@@ -22,7 +22,7 @@ const SHARDS: usize = 64;
 /// code.
 #[derive(Debug)]
 pub struct ShardedCodeCache {
-    shards: Box<[Mutex<LruMap<B256, Bytecode, ByLength>>]>,
+    shards: Box<[PaddedShard]>,
 }
 
 impl ShardedCodeCache {
@@ -34,25 +34,40 @@ impl ShardedCodeCache {
         let per_shard = (total_entries / SHARDS as u32).max(1);
         Self {
             shards: (0..SHARDS)
-                .map(|_| Mutex::new(LruMap::new(ByLength::new(per_shard))))
+                .map(|_| PaddedShard(Mutex::new(LruMap::new(ByLength::new(per_shard)))))
                 .collect(),
         }
     }
 
     /// Returns the bytecode cached under `code_hash`, if any.
     pub fn get(&self, code_hash: &B256) -> Option<Bytecode> {
-        self.shard(code_hash).lock().get(code_hash).cloned()
+        self.shard(code_hash).0.lock().get(code_hash).cloned()
     }
 
     /// Caches `code` under `code_hash`.
     pub fn insert(&self, code_hash: B256, code: Bytecode) {
-        self.shard(&code_hash).lock().insert(code_hash, code);
+        self.shard(&code_hash).0.lock().insert(code_hash, code);
     }
 
-    fn shard(&self, code_hash: &B256) -> &Mutex<LruMap<B256, Bytecode, ByLength>> {
+    fn shard(&self, code_hash: &B256) -> &PaddedShard {
         &self.shards[code_hash.0[0] as usize % SHARDS]
     }
 }
+
+/// One bytecode shard, padded to occupy whole cache lines by itself.
+///
+/// An LRU `get` reorders recency on every read, so even a cache *hit* writes to the shard's
+/// lock and map header. At the measured 88 bytes / align 8 of `Mutex<LruMap<..>>`, shards
+/// packed into a plain slice straddle 64-byte cache-line boundaries: touching shard N's
+/// recency state also dirties the line holding shard N+1's lock byte, so the two shards
+/// contend on that shared line even though they guard unrelated keys — defeating most of the
+/// contention reduction the striping is meant to buy. Padding each element to its own line
+/// removes that cross-shard interference. 128 (not 64) matches the alignment `fixed-cache`
+/// uses for its buckets, for the same reason: Intel hardware prefetches cache lines in
+/// adjacent 128-byte pairs, so a lone 64-byte pad can still be co-fetched with its neighbour.
+#[repr(align(128))]
+#[derive(Debug)]
+struct PaddedShard(Mutex<LruMap<B256, Bytecode, ByLength>>);
 
 #[cfg(test)]
 mod tests {
@@ -61,6 +76,22 @@ mod tests {
 
     fn code(byte: u8) -> Bytecode {
         Bytecode::new_raw(Bytes::from(vec![byte, 0x00]))
+    }
+
+    /// A padding fix that silently stops working (e.g. after a dependency bump changes
+    /// `LruMap`'s layout) is worse than no padding at all, because the false-sharing it was
+    /// meant to prevent returns invisibly. Pin down both properties directly.
+    #[test]
+    fn padded_shard_occupies_a_full_cache_line() {
+        assert!(
+            std::mem::size_of::<PaddedShard>() >= 128,
+            "shard must be at least one 128-byte line"
+        );
+        assert_eq!(
+            std::mem::align_of::<PaddedShard>(),
+            128,
+            "alignment, not just size, is what keeps shards from sharing a line"
+        );
     }
 
     #[test]

@@ -47,34 +47,6 @@ impl CallCounters {
     }
 }
 
-/// Diagnostic counters collected only when debug instrumentation is enabled.
-#[derive(Debug)]
-struct DebugCounters {
-    started: Instant,
-    /// Provider reads issued (drives timing sampling; hits skip this in serve mode).
-    reads_seen: Cell<u64>,
-    /// Logical state reads (hits + misses) — the spec's "total reads per call".
-    logical_reads: Cell<u64>,
-    provider_nanos: Cell<u64>,
-    distinct_accounts: RefCell<HashSet<Address>>,
-    distinct_slots: RefCell<HashSet<(Address, StorageKey)>>,
-    overflowed: Cell<bool>,
-}
-
-impl Default for DebugCounters {
-    fn default() -> Self {
-        Self {
-            started: Instant::now(),
-            reads_seen: Cell::new(0),
-            logical_reads: Cell::new(0),
-            provider_nanos: Cell::new(0),
-            distinct_accounts: RefCell::new(HashSet::default()),
-            distinct_slots: RefCell::new(HashSet::default()),
-            overflowed: Cell::new(false),
-        }
-    }
-}
-
 /// A per-call `StateProvider` pinned to one cache generation.
 ///
 /// `shadow` mode: every read goes to the underlying provider (the returned
@@ -202,6 +174,34 @@ impl<S> Drop for RpcCachedStateProvider<S> {
     }
 }
 
+/// Diagnostic counters collected only when debug instrumentation is enabled.
+#[derive(Debug)]
+struct DebugCounters {
+    started: Instant,
+    /// Provider reads issued (drives timing sampling; hits skip this in serve mode).
+    reads_seen: Cell<u64>,
+    /// Logical state reads (hits + misses) — the spec's "total reads per call".
+    logical_reads: Cell<u64>,
+    provider_nanos: Cell<u64>,
+    distinct_accounts: RefCell<HashSet<Address>>,
+    distinct_slots: RefCell<HashSet<(Address, StorageKey)>>,
+    overflowed: Cell<bool>,
+}
+
+impl Default for DebugCounters {
+    fn default() -> Self {
+        Self {
+            started: Instant::now(),
+            reads_seen: Cell::new(0),
+            logical_reads: Cell::new(0),
+            provider_nanos: Cell::new(0),
+            distinct_accounts: RefCell::new(HashSet::default()),
+            distinct_slots: RefCell::new(HashSet::default()),
+            overflowed: Cell::new(false),
+        }
+    }
+}
+
 /// Zero-storage normalization, identical to the engine cache's convention:
 /// a cached zero means "known zero", surfaced to callers as `None`.
 #[inline]
@@ -227,7 +227,7 @@ impl<S: AccountReader> AccountReader for RpcCachedStateProvider<S> {
                 CachedStatus::NotCached(value) => {
                     self.record_miss(ReadKind::Account);
                     if value.is_none() {
-                        self.handle.metrics().account_negative_total.increment(1);
+                        self.call.tally.record_account_negative();
                     }
                     Ok(value)
                 }
@@ -248,7 +248,7 @@ impl<S: AccountReader> AccountReader for RpcCachedStateProvider<S> {
                 CachedStatus::NotCached(_) => {
                     self.record_miss(ReadKind::Account);
                     if truth.is_none() {
-                        self.handle.metrics().account_negative_total.increment(1);
+                        self.call.tally.record_account_negative();
                     }
                 }
             }
@@ -274,7 +274,7 @@ impl<S: BytecodeReader> BytecodeReader for RpcCachedStateProvider<S> {
                 Some(code) => self.handle.code_lru_insert(*code_hash, code.clone()),
                 None => {
                     self.generation.insert_code_absent(*code_hash);
-                    self.handle.metrics().code_negative_total.increment(1);
+                    self.call.tally.record_code_negative();
                 }
             }
             Ok(truth)
@@ -296,7 +296,7 @@ impl<S: BytecodeReader> BytecodeReader for RpcCachedStateProvider<S> {
                     Some(code) => self.handle.code_lru_insert(*code_hash, code.clone()),
                     None => {
                         self.generation.insert_code_absent(*code_hash);
-                        self.handle.metrics().code_negative_total.increment(1);
+                        self.call.tally.record_code_negative();
                     }
                 }
             }
@@ -328,7 +328,7 @@ impl<S: StateProvider> StateProvider for RpcCachedStateProvider<S> {
                 CachedStatus::NotCached(value) => {
                     self.record_miss(ReadKind::Storage);
                     if value.is_zero() {
-                        self.handle.metrics().storage_zero_total.increment(1);
+                        self.call.tally.record_storage_zero();
                     }
                     Ok(nonzero_storage_value(value))
                 }
@@ -350,7 +350,7 @@ impl<S: StateProvider> StateProvider for RpcCachedStateProvider<S> {
                 CachedStatus::NotCached(_) => {
                     self.record_miss(ReadKind::Storage);
                     if truth.is_none_or(|value| value.is_zero()) {
-                        self.handle.metrics().storage_zero_total.increment(1);
+                        self.call.tally.record_storage_zero();
                     }
                 }
             }
@@ -725,6 +725,26 @@ mod tests {
             1,
             "the Drop flush must not double-count an already-flushed call"
         );
+        assert_eq!(handle.stats().account_hits.load(Ordering::Relaxed), 1);
+    }
+
+    /// `Drop` is the only non-test caller of `flush_call_metrics` — every other test flushes
+    /// explicitly first. Without this test, deleting the flush from `Drop` would leave the
+    /// suite green while production silently reported zero hits and misses forever.
+    #[test]
+    fn drop_publishes_counters_without_explicit_flush() {
+        let handle = test_handle(StateCacheMode::Serve);
+        let address = Address::random();
+        let provider = MockEthProvider::default();
+        provider.add_account(address, ExtendedAccount::new(1, U256::from(42)));
+        let wrapper = pinned(&handle, provider);
+
+        let _ = wrapper.basic_account(&address).unwrap(); // miss, fills the cache
+        let _ = wrapper.basic_account(&address).unwrap(); // hit
+
+        drop(wrapper); // no explicit flush_call_metrics() call
+
+        assert_eq!(handle.stats().account_misses.load(Ordering::Relaxed), 1);
         assert_eq!(handle.stats().account_hits.load(Ordering::Relaxed), 1);
     }
 

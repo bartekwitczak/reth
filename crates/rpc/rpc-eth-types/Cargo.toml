@@ -81,6 +81,7 @@ reth-storage-api = { workspace = true, features = ["std"] }
 futures.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["rt", "macros", "time"] }
+metrics-util = { workspace = true, features = ["debugging"] }
 
 [features]
 js-tracer = ["revm-inspectors/js-tracer"]

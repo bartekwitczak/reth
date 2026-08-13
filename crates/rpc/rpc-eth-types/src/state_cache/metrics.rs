@@ -192,6 +192,15 @@ impl StateCacheStats {
 pub struct CallTally {
     hits: [Cell<u64>; 4],
     misses: [Cell<u64>; 4],
+    /// Absent-account observations this call cached. No `StateCacheStats` equivalent exists —
+    /// this drains to Prometheus only. A plain field rather than a fourth `ReadKind`-indexed
+    /// array: the three observation counters below don't share a kind axis with each other,
+    /// so forcing them into an array would buy uniformity at the cost of clarity.
+    account_negative: Cell<u64>,
+    /// Zero-storage observations this call cached.
+    storage_zero: Cell<u64>,
+    /// Absent-bytecode observations this call cached.
+    code_negative: Cell<u64>,
 }
 
 impl CallTally {
@@ -207,6 +216,24 @@ impl CallTally {
     pub fn record_miss(&self, kind: ReadKind) {
         let cell = &self.misses[kind.index()];
         cell.set(cell.get() + 1);
+    }
+
+    /// Counts an absent-account observation cached this call.
+    #[inline]
+    pub fn record_account_negative(&self) {
+        self.account_negative.set(self.account_negative.get() + 1);
+    }
+
+    /// Counts a zero-storage observation cached this call.
+    #[inline]
+    pub fn record_storage_zero(&self) {
+        self.storage_zero.set(self.storage_zero.get() + 1);
+    }
+
+    /// Counts an absent-bytecode observation cached this call.
+    #[inline]
+    pub fn record_code_negative(&self) {
+        self.code_negative.set(self.code_negative.get() + 1);
     }
 
     /// Publishes the tally to the shared counters and resets it to zero.
@@ -226,6 +253,19 @@ impl CallTally {
                 metrics.counter_miss(kind).increment(misses);
                 stats.counter_miss(kind).fetch_add(misses, Ordering::Relaxed);
             }
+        }
+
+        let account_negative = self.account_negative.replace(0);
+        if account_negative > 0 {
+            metrics.account_negative_total.increment(account_negative);
+        }
+        let storage_zero = self.storage_zero.replace(0);
+        if storage_zero > 0 {
+            metrics.storage_zero_total.increment(storage_zero);
+        }
+        let code_negative = self.code_negative.replace(0);
+        if code_negative > 0 {
+            metrics.code_negative_total.increment(code_negative);
         }
     }
 }
@@ -284,5 +324,65 @@ mod tests {
         tally.drain_into(&metrics, &stats);
         assert_eq!(stats.storage_hits.load(Ordering::Relaxed), 3);
         assert_eq!(stats.account_misses.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn tally_batches_negative_observations_and_drains_once() {
+        // These three counters have no `StateCacheStats` twin (they're Prometheus-only), so
+        // proving they publish requires reading Prometheus itself via a local recorder rather
+        // than the `AtomicU64` trick the other `CallTally` test uses.
+        use metrics_util::debugging::{DebugValue, DebuggingRecorder};
+
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        recorder.install().expect("no recorder installed yet in this test process");
+
+        let metrics = StateCacheMetrics::default();
+        let stats = StateCacheStats::default();
+        let tally = CallTally::default();
+
+        for _ in 0..2 {
+            tally.record_account_negative();
+        }
+        tally.record_storage_zero();
+        tally.record_code_negative();
+
+        // `Snapshotter::snapshot` swaps every counter it reads back to zero, so all three
+        // must be read from one snapshot — reading them one call at a time would zero the
+        // later ones as a side effect of reading the first.
+        let counter_values = |suffix_values: &[(&str, u64)]| {
+            let snapshot = snapshotter.snapshot().into_vec();
+            for &(suffix, expected) in suffix_values {
+                let got = snapshot
+                    .iter()
+                    .find_map(|(key, _, _, value)| {
+                        (key.key().name().ends_with(suffix)).then_some(value).and_then(|value| {
+                            match value {
+                                DebugValue::Counter(v) => Some(*v),
+                                _ => None,
+                            }
+                        })
+                    })
+                    .unwrap_or(0);
+                assert_eq!(got, expected, "counter ending in {suffix}");
+            }
+        };
+
+        tally.drain_into(&metrics, &stats);
+        counter_values(&[
+            ("account_negative_total", 2),
+            ("storage_zero_total", 1),
+            ("code_negative_total", 1),
+        ]);
+
+        // The snapshot above already swapped the recorder-side counters back to zero, so a
+        // second drain that (incorrectly) re-incremented would show up in this read even
+        // though the tally itself was already reset by the first `drain_into`.
+        tally.drain_into(&metrics, &stats);
+        counter_values(&[
+            ("account_negative_total", 0),
+            ("storage_zero_total", 0),
+            ("code_negative_total", 0),
+        ]);
     }
 }

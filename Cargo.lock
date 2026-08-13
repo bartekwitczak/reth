@@ -10009,6 +10009,7 @@ dependencies = [
  "jsonrpsee-core",
  "jsonrpsee-types",
  "metrics",
+ "metrics-util",
  "parking_lot",
  "rand 0.9.4",
  "reqwest 0.13.3",

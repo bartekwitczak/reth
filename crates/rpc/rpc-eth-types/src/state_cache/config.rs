@@ -45,7 +45,10 @@ pub struct RpcStateCacheConfig {
     pub mode: StateCacheMode,
     /// Byte budget passed to `ExecutionCache::new` for each generation.
     pub generation_bytes: usize,
-    /// Entry cap for the global positive-bytecode LRU.
+    /// Target total entry budget for the sharded positive-bytecode LRU. The cache divides
+    /// this evenly across its shards, rounding down to a multiple of the shard count, with a
+    /// minimum of one entry per shard — so the effective cap can exceed this value for small
+    /// budgets and round down for ones that don't divide evenly.
     pub code_lru_entries: u32,
     /// Time 1 in N provider reads (>= 1).
     pub timing_sample_rate: u64,
